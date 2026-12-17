@@ -15,6 +15,8 @@
 
 #ifndef HDI_DRM_COMPOSITION_H
 #define HDI_DRM_COMPOSITION_H
+#include <deque>
+#include <set>
 #include <vector>
 #include <memory>
 #include <xf86drm.h>
@@ -49,7 +51,7 @@ public:
     HdiDrmComposition(const std::shared_ptr<DrmConnector> &connector,
                                       const std::shared_ptr<DrmCrtc> &crtc,
                                       const std::shared_ptr<DrmDevice> &drmDevice);
-    ~HdiDrmComposition() override {}
+    ~HdiDrmComposition() override;
     int32_t Init() override;
     int32_t SetLayers(std::vector<HdiLayer *> &layers, HdiLayer &clientLayer) override;
     int32_t Apply(bool modeSet) override;
@@ -81,6 +83,15 @@ private:
     bool CanScanout(HdiLayer &layer, const DrmPlane &plane) const;
     bool IsFullScreen(HdiLayer &layer) const;
     bool TestAssignment(const std::vector<PlaneAssignment> &assignment);
+    // oneir: FB на экране. Выведенный кадр держит FB всех своих плоскостей, пока не выведен следующий
+    // кадр (сигнал его OUT_FENCE): до этого FB может сканироваться, и drmModeRmFB отключил бы плоскость.
+    struct ScanoutFrame {
+        std::vector<std::shared_ptr<DrmGemBuffer>> fbs;
+        int outFence = -1;   // OUT_FENCE коммита кадра: сигнал - кадр на экране
+    };
+    void RetireScanout();
+    std::vector<std::shared_ptr<DrmGemBuffer>> mPendingFbs;  // FB готовящегося коммита (заполняет ApplyPlane)
+    std::deque<ScanoutFrame> mScanout;                         // выведенные кадры, последний - на экране
     std::vector<PlaneAssignment> mAssignment;   // раскладка текущего кадра
     std::vector<HdiLayer *> mFrameLayers;       // все слои кадра (для release fence)
     std::shared_ptr<DrmDevice> mDrmDevice;
@@ -89,6 +100,7 @@ private:
     std::vector<std::shared_ptr<DrmPlane>> mPrimPlanes;
     std::vector<std::shared_ptr<DrmPlane>> mOverlayPlanes;
     std::vector<std::shared_ptr<DrmPlane>> mPlanes;
+    std::set<uint32_t> mEnabledPlanes;  // oneir: busyfix — плоскости, включённые composer'ом (их и выключать)
 };
 } // OHOS
 } // HDI
