@@ -56,11 +56,13 @@ public:
     // Return value optimization
     // oneir: hwc — framebuffer создаётся один раз на буфер (повторный вызов для того же буфера
     // возвращает тот же FB); предыдущий FB держится, пока новый не выведен.
+    // oneir: слой держит только текущий FB. FB, выведенные на экран, держит HdiDrmComposition,
+    // пока их не сменит следующий выведенный кадр: иначе drmModeRmFB отключает плоскость (мерцание).
+    std::shared_ptr<DrmGemBuffer> GetGemBufferRef(bool opaque = false);
     DrmGemBuffer *GetGemBuffer(bool opaque = false);
 
 private:
-    std::unique_ptr<DrmGemBuffer> mCurrentBuffer;
-    std::unique_ptr<DrmGemBuffer> mLastBuffer;
+    std::shared_ptr<DrmGemBuffer> mCurrentBuffer;
     uint64_t mCurrentKey = 0;  // dev/ino dma-buf текущего буфера
     bool mCurrentOpaque = false;
 };
