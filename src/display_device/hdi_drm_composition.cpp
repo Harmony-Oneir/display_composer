@@ -179,6 +179,42 @@ HdiDrmComposition::HdiDrmComposition(const std::shared_ptr<DrmConnector> &connec
     DISPLAY_LOGD();
 }
 
+HdiDrmComposition::~HdiDrmComposition()
+{
+    for (auto &frame : mScanout) {
+        if (frame.outFence >= 0) {
+            close(frame.outFence);
+        }
+    }
+}
+
+// oneir: освободить FB кадров, которые уже сменены на экране. Кадр i перестаёт сканироваться, когда
+// выведен кадр i+1 (сигнал OUT_FENCE кадра i+1); последний выведенный кадр держится всегда.
+// Если сигнала нет слишком долго (очередь растёт), ждать его ограниченное время, чтобы не копить FB.
+void HdiDrmComposition::RetireScanout()
+{
+    constexpr size_t maxFrames = 4;
+    constexpr int waitMs = 100;
+    while (mScanout.size() > 1) {
+        const int nextFence = mScanout[1].outFence;
+        if (nextFence >= 0) {
+            const int timeout = (mScanout.size() > maxFrames) ? waitMs : 0;
+            struct pollfd pfd = {nextFence, POLLIN, 0};
+            if (poll(&pfd, 1, timeout) <= 0) {
+                if (timeout == 0) {
+                    break;  // следующий кадр ещё не выведен: прежние FB могут быть на экране
+                }
+                DISPLAY_LOGW("scanout: frame not presented in %{public}d ms, releasing old framebuffers", waitMs);
+            }
+        }
+        // nextFence < 0: у коммита нет OUT_FENCE - считать кадр выведенным, как при блокирующем коммите
+        if (mScanout.front().outFence >= 0) {
+            close(mScanout.front().outFence);
+        }
+        mScanout.pop_front();
+    }
+}
+
 int32_t HdiDrmComposition::Init()
 {
     DISPLAY_LOGD();
@@ -192,6 +228,11 @@ int32_t HdiDrmComposition::Init()
     mOverlayPlanes = mDrmDevice->GetDrmPlane(mCrtc->GetPipe(), DRM_PLANE_TYPE_OVERLAY);
     mPlanes.insert(mPlanes.end(), mPrimPlanes.begin(), mPrimPlanes.end());
     mPlanes.insert(mPlanes.end(), mOverlayPlanes.begin(), mOverlayPlanes.end());
+    // oneir: busyfix — состояние плоскостей после загрузки неизвестно: первый кадр выключит все незанятые
+    mEnabledPlanes.clear();
+    for (const auto &p : mPlanes) {
+        mEnabledPlanes.insert(p->GetId());
+    }
     // oneir: hwc — overlay-плоскости по порядку наложения (zpos), чтобы слои выше по Z шли на верхние
     std::stable_sort(mOverlayPlanes.begin(), mOverlayPlanes.end(),
         [](const std::shared_ptr<DrmPlane> &a, const std::shared_ptr<DrmPlane> &b) {
@@ -526,12 +567,16 @@ int32_t HdiDrmComposition::ApplyPlane(const PlaneAssignment &as, drmModeAtomicRe
         DISPLAY_LOGE("set plane rects failed errno %{public}d", errno));
 
     // нижний слой (клиентский буфер или слой на основной плоскости) — непрозрачный, остальные — в своём формате
-    DrmGemBuffer *gem = layer.GetGemBuffer(as.isClient || as.opaque);
+    std::shared_ptr<DrmGemBuffer> gemRef = layer.GetGemBufferRef(as.isClient || as.opaque);
+    DrmGemBuffer *gem = gemRef.get();
     DISPLAY_CHK_RETURN((gem == nullptr || !gem->IsValid()), DISPLAY_FAILURE,
         DISPLAY_LOGE("no valid framebuffer for layer %{public}u", layer.GetId()));
     int ret = drmModeAtomicAddProperty(pset, plane.GetId(), plane.GetPropFbId(), gem->GetFbId());
     ret |= drmModeAtomicAddProperty(pset, plane.GetId(), plane.GetPropCrtcId(), mCrtc->GetId());
     DISPLAY_CHK_RETURN((ret < 0), DISPLAY_FAILURE, DISPLAY_LOGE("set fb/crtc failed errno %{public}d", errno));
+    if (withFence) {
+        mPendingFbs.push_back(gemRef);  // oneir: FB этого кадра держится, пока кадр не сменится на экране
+    }
 
     // необязательные свойства — только если плоскость их поддерживает
     if (plane.GetPropAlphaId() != 0) {
@@ -609,6 +654,12 @@ int32_t HdiDrmComposition::RemoveUnusePlane(drmModeAtomicReqPtr pset)
         bool used = std::any_of(mAssignment.begin(), mAssignment.end(),
             [&drmPlane](const PlaneAssignment &as) { return as.plane == drmPlane; });
         if (!used) {
+            // oneir: busyfix — уже выключенную плоскость в коммит не добавлять: i915 завершает «фиктивный»
+            // коммит выключенной плоскости позже события смены кадра, и следующий неблокирующий коммит
+            // получал EBUSY («[PLANE:39:plane 2A] busy with a previous commit»)
+            if (mEnabledPlanes.erase(drmPlane->GetId()) == 0) {
+                continue;
+            }
             drmModeAtomicAddProperty(pset, drmPlane->GetId(), drmPlane->GetPropFbId(), 0);
             drmModeAtomicAddProperty(pset, drmPlane->GetId(), drmPlane->GetPropCrtcId(), 0);
             drmPlane->UnBindPipe();
@@ -622,10 +673,15 @@ int32_t HdiDrmComposition::FindPlaneAndApply(drmModeAtomicReqPtr pset)
 {
     for (const auto &as : mAssignment) {
         if (ApplyPlane(as, pset, true) != DISPLAY_SUCCESS) {
-            DISPLAY_LOGE("apply plane %{public}u failed", as.plane->GetId());
+            DISPLAY_LOGE("apply plane %{public}u failed, plane is disabled in this frame", as.plane->GetId());
+            // oneir: плоскость не должна остаться со старым FB: он освобождается, когда этот кадр выведен
+            drmModeAtomicAddProperty(pset, as.plane->GetId(), as.plane->GetPropFbId(), 0);
+            drmModeAtomicAddProperty(pset, as.plane->GetId(), as.plane->GetPropCrtcId(), 0);
+            mEnabledPlanes.erase(as.plane->GetId());  // oneir: busyfix
             continue;
         }
         as.plane->BindToPipe(1 << mCrtc->GetPipe());
+        mEnabledPlanes.insert(as.plane->GetId());  // oneir: busyfix
     }
     return DISPLAY_SUCCESS;
 }
@@ -636,6 +692,8 @@ int32_t HdiDrmComposition::Apply(bool modeSet)
     int ret = 0;
     std::unique_ptr<DrmModeBlock> modeBlock;
     int drmFd = mDrmDevice->GetDrmFd();
+    mPendingFbs.clear();
+    RetireScanout();  // oneir: освободить FB кадров, уже сменённых на экране
 
     ret = UpdateMode(modeBlock);
     DISPLAY_CHK_RETURN((ret != DISPLAY_SUCCESS), DISPLAY_FAILURE, DISPLAY_LOGE("update mode failed"));
@@ -720,6 +778,14 @@ int32_t HdiDrmComposition::Apply(bool modeSet)
         usleep(1000);
         ret = drmModeAtomicCommit(drmFd, atomicReqPtr.Get(), flags, userData);
     }
+    if (ret != 0 && errno == EBUSY && nonblock) {
+        // oneir: busyfix — кадр нельзя пропустить: без коммита release fence слоёв остаются старыми, и RS
+        // рисует в буфер на экране (полоса). Блокирующий коммит ждёт предыдущий вместо отказа.
+        DISPLAY_LOGW("drmModeAtomicCommit busy after %{public}d retries, blocking commit", EBUSY_RETRIES);
+        FlipTracker::Instance().ClearPending(crtcId);  // у блокирующего коммита события не будет
+        ret = drmModeAtomicCommit(drmFd, atomicReqPtr.Get(),
+            flags & ~(DRM_MODE_ATOMIC_NONBLOCK | DRM_MODE_PAGE_FLIP_EVENT), nullptr);
+    }
     if (ret != 0 && nonblock) {
         FlipTracker::Instance().ClearPending(crtcId); // события не будет
     }
@@ -733,6 +799,16 @@ int32_t HdiDrmComposition::Apply(bool modeSet)
     // отдавался нескольким слоям и закрывался повторно). Получают все слои кадра: и выведенные аппаратно,
     // и скомпонованные RS — их прежние буферы могли оставаться на экране до этого коммита.
     const int outFence = static_cast<int>(crtcOutFence);
+    // oneir: кадр выведен (блокирующий коммит) или будет выведен (неблокирующий): его FB держатся до
+    // вывода следующего кадра; кадры, уже сменённые на экране, освобождаются
+    {
+        ScanoutFrame frame;
+        frame.fbs = std::move(mPendingFbs);
+        mPendingFbs.clear();
+        frame.outFence = (outFence >= 0) ? dup(outFence) : -1;
+        mScanout.push_back(std::move(frame));
+        RetireScanout();
+    }
     if (outFence >= 0) {
         for (auto layer : mCompLayers) {
             layer->SetReleaseFence(dup(outFence));
