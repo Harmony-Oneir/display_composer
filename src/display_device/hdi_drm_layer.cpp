@@ -74,7 +74,19 @@ void DrmGemBuffer::Init(int drmFd, HdiLayerBuffer &hdl, bool opaque)
     DISPLAY_LOGD("w: %{public}d  h: %{public}d mDrmFormat : %{public}d gemHandles: %{public}d pitches: %{public}d "
         "offsets: %{public}d",
         hdl.GetWight(), hdl.GetHeight(), mDrmFormat, gemHandles[0], pitches[0], offsets[0]);
-    DISPLAY_CHK_RETURN_NOT_VALUE((ret != 0), DISPLAY_LOGE("can not add fb errno %{public}d", errno));
+    const int addFbErrno = errno;
+    // oneir: GEM handle закрывается сразу: FB держит свою ссылку на объект. drmPrimeFDToHandle для одного
+    // dma-buf возвращает один и тот же handle, и два живых DrmGemBuffer одного буфера (FB на экране и новый
+    // FB того же буфера) закрыли бы общий handle дважды, второй раз - возможно, уже чужой с тем же номером.
+    if (mGemHandle != 0) {
+        struct drm_gem_close gemClose = { 0 };
+        gemClose.handle = mGemHandle;
+        if (drmIoctl(drmFd, DRM_IOCTL_GEM_CLOSE, &gemClose)) {
+            DISPLAY_LOGE("can not close gem handle %{public}u errno %{public}d", mGemHandle, errno);
+        }
+        mGemHandle = 0;
+    }
+    DISPLAY_CHK_RETURN_NOT_VALUE((ret != 0), DISPLAY_LOGE("can not add fb errno %{public}d", addFbErrno));
 }
 
 DrmGemBuffer::~DrmGemBuffer()
@@ -98,10 +110,10 @@ DrmGemBuffer::~DrmGemBuffer()
 bool DrmGemBuffer::IsValid()
 {
     DISPLAY_LOGD();
-    return (mGemHandle != INVALID_DRM_ID) && (mFdId != INVALID_DRM_ID);
+    return mFdId != INVALID_DRM_ID;  // oneir: GEM handle закрыт сразу после drmModeAddFB2
 }
 
-DrmGemBuffer *HdiDrmLayer::GetGemBuffer(bool opaque)
+std::shared_ptr<DrmGemBuffer> HdiDrmLayer::GetGemBufferRef(bool opaque)
 {
     DISPLAY_LOGD();
     HdiLayerBuffer *buf = GetCurrentBuffer();
@@ -115,14 +127,20 @@ DrmGemBuffer *HdiDrmLayer::GetGemBuffer(bool opaque)
         key = (static_cast<uint64_t>(st.st_dev) << 32) ^ static_cast<uint64_t>(st.st_ino);
     }
     if (mCurrentBuffer != nullptr && key != 0 && key == mCurrentKey && opaque == mCurrentOpaque) {
-        return mCurrentBuffer.get();
+        return mCurrentBuffer;
     }
-    std::unique_ptr<DrmGemBuffer> ptr = std::make_unique<DrmGemBuffer>(DrmDevice::GetDrmFd(), *buf, opaque);
-    mLastBuffer = std::move(mCurrentBuffer);
-    mCurrentBuffer = std::move(ptr);
-    mCurrentKey = key;
+    // прежний FB уничтожается здесь, только если его больше никто не держит (FB на экране держит
+    // HdiDrmComposition до смены кадра)
+    mCurrentBuffer = std::make_shared<DrmGemBuffer>(DrmDevice::GetDrmFd(), *buf, opaque);
+    // FB, который не удалось создать, не кэшируется: в следующем кадре будет новая попытка
+    mCurrentKey = mCurrentBuffer->IsValid() ? key : 0;
     mCurrentOpaque = opaque;
-    return mCurrentBuffer.get();
+    return mCurrentBuffer;
+}
+
+DrmGemBuffer *HdiDrmLayer::GetGemBuffer(bool opaque)
+{
+    return GetGemBufferRef(opaque).get();
 }
 } // namespace OHOS
 } // namespace HDI
